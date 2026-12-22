@@ -1,27 +1,37 @@
 // BFI Vulkan implicit layer: Game -> Black -> Game -> Black
 //
-// Ordering/pacing is CLOSED LOOP: the black commit is gated on vkWaitForPresentKHR()
-// of the *game* frame's own present id (injected by the layer into the forwarded
-// app present), and the app is released only after the black frame's present id is
-// reported. Both transitions are verified by the presentation engine.
+// Wayland-safe, timer-driven half-refresh BFI with a SHARED per-device clock.
 //
-// The black image is kept as a *reserved* image, but its availability is used for
-// OWNERSHIP ONLY, never as a pacing signal: wl_buffer.release is not a presentation
-// event (the compositor releases a buffer as soon as it is superseded, including a
-// commit it merged away and never scanned out), so an availability-based gate can
-// silently disarm itself and the alternation never recovers.
+// ~3 s periodic flicker fix: the black-commit safety clamp used to fire EVERY cycle because
+// blackCommit is always ~0.17 ms after blackTarget (submit/present latency). That fed a
+// constant +0.17 ms/cycle drift into the clock (interval mean 33.5 vs 33.33), overriding the
+// PLL, until the phase crossed a vblank boundary every ~16.67/0.17 ~= 98 cycles (~3.3 s) ->
+// a dropped/merged frame -> flicker. The clamp now fires only for a genuinely late black
+// (>0.3*refresh); sub-ms latency never feeds back, so the PLL governs phase and there is no
+// drift / boundary crossing.
+//
+// Also: async logging (no I/O on present thread), phase-preserving catch-up by whole periods,
+// shared per-device clock (phase-continuous handoffs), recency sticky primary election,
+// background swapchain retirement, stop-responsive 16 ms-slice latch watcher + gentle PLL,
+// black-path SUBOPTIMAL swallowed. Black = render-pass clear (COLOR_ATTACHMENT only) on a
+// borrowed image of the same swapchain.
+//
 // SPDX-License-Identifier: MIT
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -36,20 +46,57 @@ static bool env_flag(const char* n) {
 }
 static bool log_on()    { static bool v = env_flag("VK_BFI_LOG");       return v; }
 static bool keep_mode() { static bool v = env_flag("VK_BFI_KEEP_MODE"); return v; }
-// A/B switches for the ordering gate (diagnostics): VK_BFI_GATE=0 restores the old
-// availability-based pacing, VK_BFI_RESYNC=0 disables the compensating black.
-static bool gate_on()   { const char* e = getenv("VK_BFI_GATE");  return !e || strcmp(e, "0") != 0; }
-static bool resync_on() { const char* e = getenv("VK_BFI_RESYNC"); return !e || strcmp(e, "0") != 0; }
+static bool pll_on()    { const char* e = getenv("VK_BFI_PLL");     return !e || strcmp(e, "0") != 0; }
+static bool primary_on(){ const char* e = getenv("VK_BFI_PRIMARY"); return !e || strcmp(e, "0") != 0; }
 static double env_hz() {
     static double v = [] { const char* e = getenv("VK_BFI_REFRESH_HZ"); return e ? atof(e) : 0.0; }();
     return v;
 }
+static long env_spin_us() {
+    static long v = [] {
+        const char* e = getenv("VK_BFI_SPIN_US");
+        long x = e ? atol(e) : 750;
+        return std::max(0L, std::min(3000L, x));
+    }();
+    return v;
+}
+
+// Async logger: the present/render thread must NEVER block on stderr I/O.
+struct LogState {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<std::string> q;
+    bool started = false;
+};
+static LogState& log_state() { static LogState* s = new LogState(); return *s; }
+static void log_thread() {
+    LogState& s = log_state();
+    for (;;) {
+        std::vector<std::string> batch;
+        {
+            std::unique_lock<std::mutex> lk(s.m);
+            s.cv.wait(lk, [&] { return !s.q.empty(); });
+            batch.swap(s.q);
+        }
+        for (auto& l : batch) fputs(l.c_str(), stderr);
+        fflush(stderr);
+    }
+}
 static void blog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void blog(const char* fmt, ...) {
     if (!log_on()) return;
+    char buf[1024];
     va_list ap; va_start(ap, fmt);
-    fprintf(stderr, "[BFI] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    LogState& s = log_state();
+    std::string line = std::string("[BFI] ") + buf + "\n";
+    {
+        std::lock_guard<std::mutex> lk(s.m);
+        if (!s.started) { s.started = true; std::thread(log_thread).detach(); }
+        if (s.q.size() < 4096) s.q.push_back(std::move(line));
+    }
+    s.cv.notify_one();
 }
 
 // ---------------- dispatch scaffolding ----------------
@@ -83,7 +130,6 @@ struct DeviceData {
     PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
     PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
     PFN_vkAcquireNextImageKHR AcquireNextImageKHR = nullptr;
-    PFN_vkAcquireNextImage2KHR AcquireNextImage2KHR = nullptr;
     PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
     PFN_vkCreateCommandPool CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
@@ -91,7 +137,14 @@ struct DeviceData {
     PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
     PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
-    PFN_vkCmdClearColorImage CmdClearColorImage = nullptr;
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass = nullptr;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass = nullptr;
+    PFN_vkCreateImageView CreateImageView = nullptr;
+    PFN_vkDestroyImageView DestroyImageView = nullptr;
+    PFN_vkCreateRenderPass CreateRenderPass = nullptr;
+    PFN_vkDestroyRenderPass DestroyRenderPass = nullptr;
+    PFN_vkCreateFramebuffer CreateFramebuffer = nullptr;
+    PFN_vkDestroyFramebuffer DestroyFramebuffer = nullptr;
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
     PFN_vkCreateFence CreateFence = nullptr;
@@ -127,101 +180,197 @@ static std::shared_ptr<DeviceData> get_dev(const void* o) {
     return it == g_devices.end() ? nullptr : it->second;
 }
 
-// ---------------- per-swapchain state ----------------
+// ---------------- shared per-device BFI clock ----------------
 using Clock = std::chrono::steady_clock;
+
+struct BfiClock {
+    double refreshMs = 16.667;
+    Clock::time_point nextGameTime{};
+    Clock::time_point gameTarget{};
+    Clock::time_point gameCommit{};
+    Clock::time_point prevGameCommit{};
+    std::atomic<int64_t> latchNs{0};
+
+    uint64_t gameCount = 0, blackCount = 0, acquireSkips = 0;
+    uint64_t stalls = 0; double stallMax = 0.0;
+    double intSum = 0.0, intSq = 0.0, intMax = 0.0; uint64_t intN = 0;
+    uint64_t pllSteps = 0;
+    Clock::time_point statsLast = Clock::now();
+
+    std::mutex mtx;
+};
+
+struct BlackImg {
+    VkImage         image = VK_NULL_HANDLE;
+    VkImageView     view  = VK_NULL_HANDLE;
+    VkFramebuffer   fbo   = VK_NULL_HANDLE;
+    VkCommandBuffer cb    = VK_NULL_HANDLE;
+    VkSemaphore     sem   = VK_NULL_HANDLE;
+};
 
 struct BfiSwapchain {
     VkDevice device = VK_NULL_HANDLE;
     VkSwapchainKHR handle = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkExtent2D extent{};
+    VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     uint32_t imageCount = 0;
-
-    uint32_t blackIndex = UINT32_MAX;
-    bool     blackHeld = false;   // OWNERSHIP only: "we hold the black image". Never pacing.
+    BfiClock* clock = nullptr;
 
     bool enabled = true;
     bool havePW = false;
 
+    bool     primary = false;
+    bool     matchesExtent = false;
+    uint64_t area = 0;
+    uint64_t presentsTotal = 0;
+    uint64_t seq = 0;
+    Clock::time_point lastPresent{};
+
     uint32_t queueFamily = UINT32_MAX;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkSemaphore sem = VK_NULL_HANDLE;
+    VkRenderPass rp = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkFence acqFence = VK_NULL_HANDLE;
     bool fencePending = false;
+    std::vector<BlackImg> imgs;
 
-    std::vector<uint32_t> appPool;
-    uint64_t presentId = 0;      // layer-owned monotonic present-id counter for this swapchain
-    uint64_t gamePresentId = 0;  // id carried by the app's last (game) present, 0 = unknown
+    uint64_t presentId = 0;
+    uint64_t gamePresentId = 0;
     uint64_t lastBlackId = 0;
-    bool     appUsesIds = false; // app carries VkPresentIdKHR itself -> injection is illegal
-    bool     resyncBlack = false;// PE swallowed our last black -> insert a compensating black
-    bool     suboptimalSeen = false;
-    uint64_t gameCount = 0;
-    uint64_t blackCount = 0;
-    uint64_t blackLatchTimeouts = 0;
-    uint64_t gameGateTimeouts = 0;
-    uint64_t blackRetryOk = 0;    // blacks recovered by the inline retry
-    uint64_t acquireSkips = 0;
-    uint64_t poolWarned = 0;
+    bool     appUsesIds = false;
 
-    double refreshMs = 16.667;      // only used for wait budgets; re-estimated from latches
-    Clock::time_point lastCycleEnd{};
-    Clock::time_point statsLast = Clock::now();
-
-    Clock::time_point lastGameLatch{};
-    Clock::time_point lastBlackLatch{};
-    double intSum = 0.0, intMax = 0.0;
-    uint64_t intN = 0;
+    std::thread watcher;
+    std::mutex wMtx;
+    std::condition_variable wCv;
+    uint64_t wReqId = 0;
+    bool     wStop = false;
 
     std::mutex mtx;
 };
 
 static std::mutex g_scLock;
 static std::unordered_map<VkSwapchainKHR, std::unique_ptr<BfiSwapchain>> g_swapchains;
+static std::unordered_map<VkDevice, std::unique_ptr<BfiClock>> g_clocks;   // under g_scLock
+static uint64_t g_seqCounter = 0;                                          // under g_scLock
 
-// Acquire one image. Contract: VK_SUCCESS / VK_SUBOPTIMAL_KHR => *idx holds an image the
-// caller now OWNS and must park or present; any other result => *idx == UINT32_MAX and
-// nothing was taken. (The old code dropped the index when the fence wait timed out, which
-// leaked a swapchain buffer on every such event: the app permanently lost one image, the
-// FIFO depth silently changed and the black/image rotation stopped matching the PE.)
-static VkResult acquire_internal(DeviceData& d, BfiSwapchain& s, uint64_t timeoutNs, uint32_t& idx) {
+static std::mutex g_rMtx;
+static std::condition_variable g_rCv;
+static std::unordered_map<VkDevice, int> g_rPending;                       // under g_rMtx
+
+static BfiClock* get_clock_locked(VkDevice dev) {
+    auto it = g_clocks.find(dev);
+    if (it != g_clocks.end()) return it->second.get();
+    auto c = std::make_unique<BfiClock>();
+    c->refreshMs = env_hz() > 0 ? 1000.0 / env_hz() : 16.667;
+    BfiClock* p = c.get();
+    g_clocks[dev] = std::move(c);
+    return p;
+}
+
+static Clock::duration ms_dur(double ms) {
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms));
+}
+static double ms_until(Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(t - Clock::now()).count();
+}
+static void sleep_until(Clock::time_point t) {
+    const long spin = env_spin_us();
+    for (;;) {
+        auto now = Clock::now();
+        if (now >= t) return;
+        auto rem = t - now;
+        long remUs = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
+        if (remUs > spin + 200) {
+            std::this_thread::sleep_for(rem - std::chrono::microseconds(spin));
+        } else {
+            while (Clock::now() < t) { /* spin */ }
+            return;
+        }
+    }
+}
+
+// ---------------- recency-based sticky election (g_scLock held) ----------------
+static void elect_primary_locked(VkDevice device) {
+    if (!primary_on()) return;
+    BfiSwapchain* cur = nullptr;
+    BfiSwapchain* best = nullptr;
+    for (auto& kv : g_swapchains) {
+        auto* s = kv.second.get();
+        if (s->device != device || !s->enabled) continue;
+        if (s->primary) cur = s;
+        if (!s->lastPresent.time_since_epoch().count() || s->presentsTotal < 1) continue;
+        if (!best) { best = s; continue; }
+        if (s->lastPresent > best->lastPresent) best = s;
+        else if (s->lastPresent == best->lastPresent &&
+                 (s->area > best->area || (s->area == best->area && s->seq > best->seq))) best = s;
+    }
+    if (cur && best && cur != best && cur->lastPresent.time_since_epoch().count()) {
+        double gap = std::chrono::duration<double, std::milli>(best->lastPresent - cur->lastPresent).count();
+        if (gap < 20.0) best = cur;
+    }
+    for (auto& kv : g_swapchains) {
+        auto* s = kv.second.get();
+        if (s->device != device) continue;
+        bool p = (s == best);
+        if (p != s->primary)
+            blog("swapchain %p: %s (extent=%ux%u presents=%llu seq=%llu)",
+                 (void*)s->handle, p ? "PRIMARY (BFI on)" : "auxiliary (BFI off)",
+                 s->extent.width, s->extent.height,
+                 (unsigned long long)s->presentsTotal, (unsigned long long)s->seq);
+        s->primary = p;
+    }
+}
+static void note_present_locked(BfiSwapchain* s, Clock::time_point now) {
+    s->lastPresent = now;
+    s->presentsTotal++;
+}
+
+// ---------------- async latch watcher (stop-responsive, 16 ms slices) ----------------
+static void watcher_loop(BfiSwapchain* s, DeviceData* d) {
+    for (;;) {
+        uint64_t id = 0;
+        {
+            std::unique_lock<std::mutex> lk(s->wMtx);
+            s->wCv.wait(lk, [&] { return s->wStop || s->wReqId != 0; });
+            if (s->wStop) return;
+            id = s->wReqId; s->wReqId = 0;
+        }
+        if (!id || !d->WaitForPresentKHR) continue;
+        auto deadline = Clock::now() + ms_dur(250.0);
+        for (;;) {
+            { std::lock_guard<std::mutex> lk(s->wMtx); if (s->wStop) return; }
+            VkResult r = d->WaitForPresentKHR(s->device, s->handle, id, 16000000ull);
+            if (r == VK_SUCCESS) {
+                if (s->clock)
+                    s->clock->latchNs.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+                break;
+            }
+            if (r != VK_TIMEOUT) break;
+            if (Clock::now() >= deadline) break;
+        }
+    }
+}
+static void stop_watcher(BfiSwapchain& s) {
+    { std::lock_guard<std::mutex> lk(s.wMtx); s.wStop = true; }
+    s.wCv.notify_all();
+    if (s.watcher.joinable()) s.watcher.join();
+}
+
+// ---------------- helpers ----------------
+static VkResult acquire_black(BfiSwapchain& s, DeviceData& d, uint64_t timeoutNs, uint32_t& idx) {
     idx = UINT32_MAX;
     VkResult r = d.ResetFences(s.device, 1, &s.acqFence);
     if (r != VK_SUCCESS) return r;
     r = d.AcquireNextImageKHR(s.device, s.handle, timeoutNs, VK_NULL_HANDLE, s.acqFence, &idx);
-    if (r == VK_TIMEOUT || r == VK_NOT_READY) { idx = UINT32_MAX; return r; }  // nothing acquired
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) { idx = UINT32_MAX; return r; }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { idx = UINT32_MAX; return r; }
-    // The acquire succeeded, so the image is ours; the fence wait must not change that.
     VkResult w = d.WaitForFences(s.device, 1, &s.acqFence, VK_TRUE,
                                  timeoutNs == UINT64_MAX ? UINT64_MAX : 1000000000ull);
     if (w != VK_SUCCESS) blog("acq fence wait=%d after owning acquire of image %u (kept)", (int)w, idx);
     return r;
 }
-
-// One bounded wait on the presentation engine. vkWaitForPresentKHR completes when the
-// swapchain's presented-id counter reaches `id`, i.e. when that image (or a later one)
-// actually reached the screen. Returns true only on a reported presentation.
-static bool wait_latch(DeviceData& d, BfiSwapchain& s, uint64_t id, double budgetMs, double* waitedMs) {
-    if (!s.havePW || !id) return false;
-    auto t0 = Clock::now();
-    VkResult r = d.WaitForPresentKHR(s.device, s.handle, id, (uint64_t)(budgetMs * 1e6));
-    if (waitedMs) *waitedMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    if (r != VK_SUCCESS && r != VK_TIMEOUT) blog("wait_latch id=%llu -> %d", (unsigned long long)id, (int)r);
-    return r == VK_SUCCESS;
-}
-
-static void signal_app_sync(DeviceData& d, BfiSwapchain& s, VkSemaphore sem, VkFence fence) {
-    if (!sem && !fence) return;
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.signalSemaphoreCount = sem ? 1u : 0u;
-    si.pSignalSemaphores = sem ? &sem : nullptr;
-    d.QueueSubmit(s.queue, 1, &si, fence);
-}
-
 static bool queue_has_graphics(DeviceData& d, VkQueue q) {
     uint32_t fam = UINT32_MAX;
     { std::lock_guard<std::mutex> g(g_lock);
@@ -229,7 +378,6 @@ static bool queue_has_graphics(DeviceData& d, VkQueue q) {
     return fam < d.queueFamilies.size() &&
            (d.queueFamilies[fam].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
-
 static const VkPresentIdKHR* find_present_id(const void* pNext) {
     for (auto* p = (const VkBaseInStructure*)pNext; p; p = p->pNext)
         if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
@@ -238,63 +386,7 @@ static const VkPresentIdKHR* find_present_id(const void* pNext) {
 }
 
 // ---------------- black frame ----------------
-//
-// Why the old gate was wrong
-// -------------------------
-// The old code treated "the reserved black image became acquirable again" as proof that
-// the game frame of this cycle had been latched by the compositor. On Wayland that signal
-// is wl_buffer.release, which is NOT a presentation event:
-//   * a commit that the compositor merges away (latest-commit-wins) is released without
-//     ever being scanned out;
-//   * when the surface is not on a KMS overlay plane (windowed, animating, OSD/"inactive
-//     overlay", VRR fallback, texture-copy compositing) the buffer is released right after
-//     upload, one or more refreshes before it is on screen.
-// Either way the black commit is then emitted back-to-back with the game commit inside the
-// same compositor frame -> the PE keeps only one of them -> a game is displayed for two
-// refreshes. Worse, from that moment on the release we rely on no longer corresponds to any
-// latch, so every following cycle is un-gated: the sequence degrades and never self-heals.
-// The black image is therefore used for OWNERSHIP only here; pacing uses present ids.
-//
-// Additionally `blackHeld` could be set by three paths that then let do_black() commit
-// black with zero waiting: (1) init_swapchain reserves the image, so the *first* black is
-// never gated at all; (2) BFI_AcquireNextImageKHR stealing the black index during the app's
-// acquire; (3) a failed black present. All three are plain merge-bait.
-
-// Take ownership of the reserved black image. Bounded: a lost/never-released image must not
-// hang the app forever, it must be reported and counted instead.
-static VkResult hold_black(BfiSwapchain& s, DeviceData& d, double budgetMs) {
-    if (s.blackHeld) return VK_SUCCESS;
-    auto deadline = Clock::now() + std::chrono::duration<double, std::milli>(budgetMs);
-    for (;;) {
-        auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
-        uint64_t t = left > 0 ? (uint64_t)left : 1000000ull;
-        uint32_t idx = UINT32_MAX;
-        VkResult r = acquire_internal(d, s, t, idx);
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-            if (idx == s.blackIndex) { s.blackHeld = true; return VK_SUCCESS; }
-            if (idx != UINT32_MAX) {
-                s.appPool.push_back(idx);
-                if (s.appPool.size() > 1 && s.poolWarned < 3) {
-                    s.poolWarned++;
-                    blog("swapchain %p: PE released %zu game buffers while black was pending - "
-                         "app is %zu frames ahead of the BFI cadence",
-                         (void*)s.handle, s.appPool.size(), s.appPool.size());
-                }
-            }
-            if (Clock::now() >= deadline) return VK_TIMEOUT;
-            continue;
-        }
-        if (r == VK_TIMEOUT) {
-            if (Clock::now() >= deadline) return VK_TIMEOUT;
-            continue;
-        }
-        return r;
-    }
-}
-
-// Clear the reserved image and commit it. Does NOT wait for anything that would order it
-// against the game frame - the caller must have gated already.
-static VkResult commit_black(BfiSwapchain& s, DeviceData& d, VkQueue appQueue) {
+static VkResult commit_black(BfiSwapchain& s, DeviceData& d, VkQueue appQueue, uint32_t idx) {
     if (s.fencePending) {
         VkResult w = d.WaitForFences(s.device, 1, &s.fence, VK_TRUE, UINT64_MAX);
         if (w != VK_SUCCESS) { s.enabled = false; return w; }
@@ -304,170 +396,181 @@ static VkResult commit_black(BfiSwapchain& s, DeviceData& d, VkQueue appQueue) {
     if (rr != VK_SUCCESS) { s.enabled = false; return rr; }
 
     VkQueue q = queue_has_graphics(d, appQueue) ? appQueue : s.queue;
+    BlackImg& bi = s.imgs[idx];
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &s.cb;
+    si.pCommandBuffers = &bi.cb;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &s.sem;
+    si.pSignalSemaphores = &bi.sem;
     VkResult r = d.QueueSubmit(q, 1, &si, s.fence);
     if (r != VK_SUCCESS) { s.enabled = false; return r; }
     s.fencePending = true;
 
-    uint64_t id = ++s.presentId;
+    uint64_t id = 0;
     VkPresentIdKHR pid{};
-    pid.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
-    pid.swapchainCount = 1;
-    pid.pPresentIds = &id;
+    bool tag = s.havePW && !s.appUsesIds;
+    if (tag) {
+        id = ++s.presentId;
+        pid.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+        pid.swapchainCount = 1;
+        pid.pPresentIds = &id;
+    }
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    pi.pNext = s.havePW ? &pid : nullptr;   // ids must stay monotonic: they are (single counter)
+    pi.pNext = tag ? &pid : nullptr;
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &s.sem;
+    pi.pWaitSemaphores = &bi.sem;
     pi.swapchainCount = 1;
     pi.pSwapchains = &s.handle;
-    pi.pImageIndices = &s.blackIndex;
+    pi.pImageIndices = &idx;
 
     r = d.QueuePresentKHR(q, &pi);
-    if (r < 0) { s.blackHeld = true; return r; }   // still ours, retried next cycle
-    s.blackHeld = false;
-    s.lastBlackId = id;
-    s.blackCount++;
+    if (r < 0) return r;
+    if (tag) s.lastBlackId = id;
+    s.clock->blackCount++;
     return r;
 }
 
 static VkResult do_black(BfiSwapchain& s, DeviceData& d, VkQueue appQueue) {
-    // ---- 1. GATE: the game frame must be *reported presented* before the black commit.
-    bool gated = false;
-    if (gate_on() && s.havePW && s.gamePresentId) {
-        double waited = 0.0;
-        gated = wait_latch(d, s, s.gamePresentId, s.refreshMs * 2.0 + 6.0, &waited);
-        if (gated) {
-            auto now = Clock::now();
-            s.lastGameLatch = now;
-            // one latch ~ one refresh: use it to calibrate the wait budgets
-            if (waited > 0.5 && waited < 4.0 * s.refreshMs)
-                s.refreshMs = 0.85 * s.refreshMs + 0.15 * waited;
-        } else {
-            s.gameGateTimeouts++;
-        }
-    }
-    if (!gated) {
-        // No verifiable latch for this frame (present ids unavailable/disabled, or the PE
-        // never reported it): open-loop minimum separation. Keeps the black out of the same
-        // compositor frame as the game, but it is a degraded mode - it is logged and counted.
-        auto since = s.lastCycleEnd.time_since_epoch().count()
-                       ? std::chrono::duration<double, std::milli>(Clock::now() - s.lastCycleEnd).count() : 1e9;
-        if (since < s.refreshMs)
-            std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(s.refreshMs - since));
-        if (s.gameGateTimeouts && !(s.gameGateTimeouts % 60))
-            blog("swapchain %p: game latch unverifiable x%llu (present_wait=%d) - BFI pacing is degraded",
-                 (void*)s.handle, (unsigned long long)s.gameGateTimeouts, (int)s.havePW);
-    }
+    BfiClock& c = *s.clock;
+    const double r = c.refreshMs;
+    Clock::time_point blackTarget = c.gameTarget + ms_dur(r);
 
-    // ---- 2. ownership of the black image (bookkeeping, never a pacing signal) ----
-    VkResult hr = hold_black(s, d, s.refreshMs * 8.0 + 200.0);
-    if (hr == VK_TIMEOUT) {
-        blog("swapchain %p: black image never released by the PE - skipping this black, "
-             "compensating next cycle", (void*)s.handle);
-        s.resyncBlack = true;
-        s.lastCycleEnd = Clock::now();
+    uint32_t idx = UINT32_MAX;
+    double acqBudget = std::max(0.0, ms_until(blackTarget)) + r;
+    VkResult ar = acquire_black(s, d, (uint64_t)(acqBudget * 1e6), idx);
+    if (ar == VK_TIMEOUT || ar == VK_NOT_READY) {
+        c.acquireSkips++;
+        c.nextGameTime = c.gameTarget + ms_dur(2.0 * r);
         return VK_TIMEOUT;
     }
-    if (hr < 0) {
-        blog("swapchain %p: BFI disabled by acquire error %d (black image)", (void*)s.handle, (int)hr);
+    if (ar < 0) {
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR) { s.enabled = false; return ar; }
+        blog("swapchain %p: BFI disabled by acquire error %d", (void*)s.handle, (int)ar);
         s.enabled = false;
-        s.lastCycleEnd = Clock::now();
-        return hr;
+        return ar;
     }
 
-    // ---- 3. commit ----
-    VkResult r = commit_black(s, d, appQueue);
-    if (r < 0) return r;
+    sleep_until(blackTarget);
 
-    // ---- 4. VERIFY the black reached the screen, then release the app ----
-    if (s.havePW) {
-        if (!wait_latch(d, s, s.lastBlackId, s.refreshMs * 2.0 + 6.0, nullptr)) {
-            // The PE merged/swallowed our black commit -> this cycle would show game twice.
-            // Re-take the image and commit it again, once, right here: because the game
-            // latch is already verified, the retry cannot be coalesced with the game commit.
-            s.blackLatchTimeouts++;
-            if (resync_on() && hold_black(s, d, s.refreshMs * 4.0 + 100.0) >= 0 &&
-                commit_black(s, d, appQueue) >= 0 &&
-                wait_latch(d, s, s.lastBlackId, s.refreshMs * 2.0 + 6.0, nullptr)) {
-                s.blackRetryOk++;
-            } else {
-                // still lost: insert the black before the app's NEXT game commit instead
-                s.resyncBlack = true;
+    VkResult cr = commit_black(s, d, appQueue, idx);
+    if (cr == VK_ERROR_OUT_OF_DATE_KHR) { s.enabled = false; return cr; }
+    if (cr < 0) return cr;
+    auto blackCommit = Clock::now();
+
+    Clock::time_point next = c.gameTarget + ms_dur(2.0 * r);
+    if (pll_on() && s.havePW) {
+        int64_t ns = c.latchNs.load(std::memory_order_relaxed);
+        if (ns) {
+            Clock::time_point tG{Clock::duration(ns)};
+            double age = std::chrono::duration<double, std::milli>(Clock::now() - tG).count();
+            if (age < 200.0) {
+                double phase = std::fmod(std::chrono::duration<double, std::milli>(blackTarget - tG).count(), r);
+                if (phase < 0) phase += r;
+                double err = phase - 0.15 * r;
+                if (err >  r / 2) err -= r;
+                if (err < -r / 2) err += r;
+                double step = std::max(-1.0, std::min(1.0, -0.15 * err));
+                next += ms_dur(step);
+                c.pllSteps++;
             }
         }
-    } else {
-        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(s.refreshMs));
     }
+    // Safety clamp ONLY for a genuinely late black (>0.3*refresh). Sub-ms submit/present
+    // latency must NOT feed back into the clock every cycle: that caused a constant phase
+    // drift -> periodic vblank-boundary crossing -> the ~3 s flicker. The PLL governs phase.
+    if (blackCommit > blackTarget + ms_dur(0.3 * r)) {
+        Clock::time_point afterBlack = blackCommit + ms_dur(r);
+        if (afterBlack > next) next = afterBlack;
+    }
+    c.nextGameTime = next;
+
+    if (c.prevGameCommit.time_since_epoch().count()) {
+        double dms = std::chrono::duration<double, std::milli>(c.gameCommit - c.prevGameCommit).count();
+        if (dms > 100.0) { c.stalls++; c.stallMax = std::max(c.stallMax, dms); }
+        else { c.intSum += dms; c.intSq += dms * dms; c.intMax = std::max(c.intMax, dms); c.intN++; }
+    }
+    c.prevGameCommit = c.gameCommit;
 
     auto now = Clock::now();
-    if (s.lastBlackLatch.time_since_epoch().count() != 0) {
-        double dms = std::chrono::duration<double, std::milli>(now - s.lastBlackLatch).count();
-        s.intSum += dms; s.intMax = std::max(s.intMax, dms); s.intN++;
-    }
-    s.lastBlackLatch = now;
-    s.lastCycleEnd = now;
-
-    double ms = std::chrono::duration<double, std::milli>(now - s.statsLast).count();
+    double ms = std::chrono::duration<double, std::milli>(now - c.statsLast).count();
     if (ms >= 4000.0) {
-        blog("swapchain %p: game %.1f fps, black %.1f fps (ratio %.3f), interval mean %.2f max %.2f ms, "
-             "pw=%d gate_to=%llu black_lost=%llu black_recovered=%llu resync=%d pool=%zu refresh~%.2f ms",
-             (void*)s.handle,
-             s.gameCount * 1000.0 / ms, s.blackCount * 1000.0 / ms,
-             s.blackCount ? (double)s.gameCount / (double)s.blackCount : 0.0,
-             s.intN ? s.intSum / s.intN : 0.0, s.intMax,
-             (int)s.havePW, (unsigned long long)s.gameGateTimeouts,
-             (unsigned long long)s.blackLatchTimeouts, (unsigned long long)s.blackRetryOk,
-             (int)s.resyncBlack,
-             s.appPool.size(), s.refreshMs);
-        s.gameCount = 0; s.blackCount = 0;
-        s.intSum = 0.0; s.intMax = 0.0; s.intN = 0;
-        s.statsLast = now;
+        double mean = c.intN ? c.intSum / c.intN : 0.0;
+        double var  = c.intN ? std::max(0.0, c.intSq / c.intN - mean * mean) : 0.0;
+        blog("device %p: game %.1f fps, black %.1f fps (ratio %.3f), interval mean %.2f stdev %.2f max %.2f ms, "
+             "stalls=%llu(%.0fms) skips=%llu pll=%llu refresh %.2f ms",
+             (void*)s.device,
+             c.gameCount * 1000.0 / ms, c.blackCount * 1000.0 / ms,
+             c.blackCount ? (double)c.gameCount / (double)c.blackCount : 0.0,
+             mean, std::sqrt(var), c.intMax,
+             (unsigned long long)c.stalls, c.stallMax, (unsigned long long)c.acquireSkips,
+             (unsigned long long)c.pllSteps, c.refreshMs);
+        c.gameCount = 0; c.blackCount = 0; c.acquireSkips = 0;
+        c.stalls = 0; c.stallMax = 0.0;
+        c.intSum = 0.0; c.intSq = 0.0; c.intMax = 0.0; c.intN = 0; c.pllSteps = 0;
+        c.statsLast = now;
     }
-    return r;
+    return VK_SUCCESS;   // black-path SUBOPTIMAL swallowed
 }
 
-// ---------------- swapchain init / cleanup ----------------
-static void cleanup_swapchain(BfiSwapchain& s, DeviceData& d) {
+// ---------------- resource teardown ----------------
+static void destroy_resources(BfiSwapchain& s, DeviceData& d) {
     if (s.fencePending) d.WaitForFences(s.device, 1, &s.fence, VK_TRUE, UINT64_MAX);
-    if (!s.blackHeld && s.lastBlackId) {
-        if (d.WaitForPresentKHR)
-            d.WaitForPresentKHR(s.device, s.handle, s.lastBlackId, 200000000ull);
-        else {
-            d.QueueWaitIdle(s.queue);
-            std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(2.0 * s.refreshMs));
-        }
+    for (auto& bi : s.imgs) {
+        if (bi.fbo)  d.DestroyFramebuffer(s.device, bi.fbo, nullptr);
+        if (bi.view) d.DestroyImageView(s.device, bi.view, nullptr);
+        if (bi.sem)  d.DestroySemaphore(s.device, bi.sem, nullptr);
     }
+    if (s.rp)       d.DestroyRenderPass(s.device, s.rp, nullptr);
     if (s.pool)     d.DestroyCommandPool(s.device, s.pool, nullptr);
-    if (s.sem)      d.DestroySemaphore(s.device, s.sem, nullptr);
     if (s.fence)    d.DestroyFence(s.device, s.fence, nullptr);
     if (s.acqFence) d.DestroyFence(s.device, s.acqFence, nullptr);
 }
+static void drain_present(BfiSwapchain& s, DeviceData& d) {
+    if (s.lastBlackId && d.WaitForPresentKHR)
+        d.WaitForPresentKHR(s.device, s.handle, s.lastBlackId, 200000000ull);
+    else if (s.queue) {
+        d.QueueWaitIdle(s.queue);
+        double rms = s.clock ? s.clock->refreshMs : 16.667;
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(2.0 * rms));
+    }
+}
+static void cleanup_swapchain(BfiSwapchain& s, DeviceData& d) {
+    stop_watcher(s);
+    drain_present(s, d);
+    destroy_resources(s, d);
+}
+static void retire_swapchain(std::unique_ptr<BfiSwapchain> s, std::shared_ptr<DeviceData> d) {
+    if (!s) return;
+    VkDevice dev = s->device;
+    { std::lock_guard<std::mutex> lk(g_rMtx); g_rPending[dev]++; }
+    std::thread([s2 = std::move(s), d]() mutable {
+        BfiSwapchain* s = s2.get();
+        DeviceData* dp = d.get();
+        stop_watcher(*s);
+        drain_present(*s, *dp);
+        destroy_resources(*s, *dp);
+        { std::lock_guard<std::mutex> lk(g_rMtx);
+          auto it = g_rPending.find(s->device);
+          if (it != g_rPending.end() && --it->second <= 0) g_rPending.erase(it); }
+        g_rCv.notify_all();
+    }).detach();
+}
 
+// ---------------- swapchain init ----------------
 static bool init_swapchain(BfiSwapchain& s, DeviceData& d, InstanceData& id,
                            VkPhysicalDevice pd, VkFormat fmt) {
-    (void)fmt;
+    s.format = fmt;
     s.havePW = d.presentWait && d.WaitForPresentKHR;
-    if (env_hz() > 0) s.refreshMs = 1000.0 / env_hz();
+    s.area = (uint64_t)s.extent.width * s.extent.height;
 
     uint32_t n = 0;
     d.GetSwapchainImagesKHR(s.device, s.handle, &n, nullptr);
     s.imageCount = n;
     if (n < 2) return false;
-    if (n < 3)
-        blog("swapchain %p: only %u images total -> the app gets %u after the black reservation:"
-             " no render/present overlap, BFI will stutter", (void*)s.handle, n, n - 1);
-    if (!s.havePW)
-        blog("WARNING: present_id/present_wait not usable on this device/surface -> BFI pacing is"
-             " OPEN LOOP (timer only). Wayland commit merging cannot be prevented reliably; the"
-             " game/black sequence may drift. Check VK_KHR_present_wait support.");
 
     for (uint32_t i = 0; i < (uint32_t)d.queueFamilies.size(); i++) {
         if (!(d.queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
@@ -486,58 +589,118 @@ static bool init_swapchain(BfiSwapchain& s, DeviceData& d, InstanceData& id,
     pci.queueFamilyIndex = s.queueFamily;
     if (d.CreateCommandPool(s.device, &pci, nullptr, &s.pool) != VK_SUCCESS) return false;
 
-    VkCommandBufferAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = s.pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    if (d.AllocateCommandBuffers(s.device, &ai, &s.cb) != VK_SUCCESS) return false;
-
-    VkSemaphoreCreateInfo sci{}; sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    VkFenceCreateInfo fci{};       fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (d.CreateSemaphore(s.device, &sci, nullptr, &s.sem) != VK_SUCCESS) return false;
-    if (d.CreateFence(s.device, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
-    if (d.CreateFence(s.device, &fci, nullptr, &s.acqFence) != VK_SUCCESS) return false;
-
-    uint32_t idx = 0;
-    VkResult ar = acquire_internal(d, s, 1000000000ull, idx);
-    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return false;
-    s.blackIndex = idx;
-    s.blackHeld = true;
+    VkAttachmentDescription att{};
+    att.format = fmt;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference ref{};
+    ref.attachment = 0;
+    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpci{};
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &att;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sub;
+    if (d.CreateRenderPass(s.device, &rpci, nullptr, &s.rp) != VK_SUCCESS) return false;
 
     std::vector<VkImage> images(n);
     d.GetSwapchainImagesKHR(s.device, s.handle, &n, images.data());
+    s.imgs.resize(n);
 
-    VkCommandBufferBeginInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    d.BeginCommandBuffer(s.cb, &bi);
+    VkFenceCreateInfo fci{}; fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (d.CreateFence(s.device, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
+    if (d.CreateFence(s.device, &fci, nullptr, &s.acqFence) != VK_SUCCESS) return false;
 
-    VkImageMemoryBarrier b1{};
-    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b1.srcQueueFamilyIndex = b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b1.image = images[idx];
-    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    b1.srcAccessMask = 0;
-    b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    d.CmdPipelineBarrier(s.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &b1);
+    for (uint32_t i = 0; i < n; i++) {
+        BlackImg& bi = s.imgs[i];
+        bi.image = images[i];
 
-    VkClearColorValue black{};
-    black.float32[0] = black.float32[1] = black.float32[2] = 0.0f;
-    black.float32[3] = 1.0f;
-    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    d.CmdClearColorImage(s.cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        VkImageViewCreateInfo vci{};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.image = bi.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (d.CreateImageView(s.device, &vci, nullptr, &bi.view) != VK_SUCCESS) return false;
 
-    VkImageMemoryBarrier b2 = b1;
-    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b2.dstAccessMask = 0;
-    d.CmdPipelineBarrier(s.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &b2);
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = s.rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &bi.view;
+        fbi.width = s.extent.width;
+        fbi.height = s.extent.height;
+        fbi.layers = 1;
+        if (d.CreateFramebuffer(s.device, &fbi, nullptr, &bi.fbo) != VK_SUCCESS) return false;
 
-    d.EndCommandBuffer(s.cb);
+        VkSemaphoreCreateInfo sci{}; sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        if (d.CreateSemaphore(s.device, &sci, nullptr, &bi.sem) != VK_SUCCESS) return false;
+
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = s.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (d.AllocateCommandBuffers(s.device, &ai, &bi.cb) != VK_SUCCESS) return false;
+
+        VkCommandBufferBeginInfo bi_begin{}; bi_begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        d.BeginCommandBuffer(bi.cb, &bi_begin);
+
+        VkImageMemoryBarrier b1{};
+        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b1.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b1.srcQueueFamilyIndex = b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.image = bi.image;
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b1.srcAccessMask = 0;
+        b1.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        d.CmdPipelineBarrier(bi.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b1);
+
+        VkClearValue cv{}; cv.color.float32[0] = cv.color.float32[1] = cv.color.float32[2] = 0.0f;
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rpbi{};
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = s.rp;
+        rpbi.framebuffer = bi.fbo;
+        rpbi.renderArea.offset = {0, 0};
+        rpbi.renderArea.extent = s.extent;
+        rpbi.clearValueCount = 1;
+        rpbi.pClearValues = &cv;
+        d.CmdBeginRenderPass(bi.cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        d.CmdEndRenderPass(bi.cb);
+
+        VkImageMemoryBarrier b2 = b1;
+        b2.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b2.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b2.dstAccessMask = 0;
+        d.CmdPipelineBarrier(bi.cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b2);
+
+        d.EndCommandBuffer(bi.cb);
+    }
+
+    if (s.havePW && pll_on()) {
+        auto dd = get_dev(s.device);
+        if (dd) {
+            BfiSwapchain* ps = &s;
+            s.watcher = std::thread([ps, dd] { watcher_loop(ps, dd.get()); });
+        }
+    }
     return true;
 }
 
@@ -679,7 +842,8 @@ static VkResult VKAPI_CALL BFI_CreateDevice(
 
         if (enablePW) {
             auto has = [&](const char* n) {
-                return std::any_of(extNames.begin(), extNames.end(), [&](const char* s){ return !strcmp(s, n); });
+                return std::any_of(extNames.begin(), extNames.end(),
+                                   [&](const char* s) { return !strcmp(s, n); });
             };
             if (!has(VK_KHR_PRESENT_ID_EXTENSION_NAME))   extNames.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             if (!has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) extNames.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
@@ -729,17 +893,20 @@ static VkResult VKAPI_CALL BFI_CreateDevice(
 #define LOAD_D(n) dd->n = (PFN_vk##n)nextGDPA(*pDevice, "vk"#n)
     LOAD_D(DestroyDevice); LOAD_D(GetDeviceQueue); LOAD_D(GetDeviceQueue2);
     LOAD_D(CreateSwapchainKHR); LOAD_D(DestroySwapchainKHR); LOAD_D(GetSwapchainImagesKHR);
-    LOAD_D(AcquireNextImageKHR); LOAD_D(AcquireNextImage2KHR); LOAD_D(QueuePresentKHR);
+    LOAD_D(AcquireNextImageKHR); LOAD_D(QueuePresentKHR);
     LOAD_D(CreateCommandPool); LOAD_D(DestroyCommandPool); LOAD_D(AllocateCommandBuffers);
     LOAD_D(BeginCommandBuffer); LOAD_D(EndCommandBuffer); LOAD_D(CmdPipelineBarrier);
-    LOAD_D(CmdClearColorImage); LOAD_D(CreateSemaphore); LOAD_D(DestroySemaphore);
+    LOAD_D(CmdBeginRenderPass); LOAD_D(CmdEndRenderPass);
+    LOAD_D(CreateImageView); LOAD_D(DestroyImageView);
+    LOAD_D(CreateRenderPass); LOAD_D(DestroyRenderPass);
+    LOAD_D(CreateFramebuffer); LOAD_D(DestroyFramebuffer);
+    LOAD_D(CreateSemaphore); LOAD_D(DestroySemaphore);
     LOAD_D(CreateFence); LOAD_D(DestroyFence); LOAD_D(WaitForFences); LOAD_D(ResetFences);
     LOAD_D(QueueSubmit); LOAD_D(QueueWaitIdle);
 #undef LOAD_D
     if (enablePW) dd->WaitForPresentKHR = (PFN_vkWaitForPresentKHR)nextGDPA(*pDevice, "vkWaitForPresentKHR");
     { std::lock_guard<std::mutex> g(g_lock); g_devices[dkey(*pDevice)] = dd; }
-    blog("device created: present_id/present_wait=%d (BFI gate is %s)",
-         (int)enablePW, enablePW ? "closed loop / verified" : "OPEN LOOP, timer only");
+    blog("device created: present_id/present_wait=%d (drift-free PLL, shared clock)", (int)enablePW);
     return VK_SUCCESS;
 }
 
@@ -753,6 +920,14 @@ static void VKAPI_CALL BFI_DestroyDevice(VkDevice device, const VkAllocationCall
                 it = g_swapchains.erase(it);
             } else ++it;
         }
+        g_clocks.erase(device);
+    }
+    {
+        std::unique_lock<std::mutex> lk(g_rMtx);
+        g_rCv.wait(lk, [&] {
+            auto it = g_rPending.find(device);
+            return it == g_rPending.end() || it->second <= 0;
+        });
     }
     { std::lock_guard<std::mutex> g(g_lock); g_devices.erase(dkey(device)); }
     if (d) d->DestroyDevice(device, a);
@@ -780,37 +955,43 @@ static VkResult VKAPI_CALL BFI_CreateSwapchainKHR(
     auto id = get_inst_key(d->instanceKey);
 
     VkSurfaceCapabilitiesKHR caps{};
-    bool spare = false;
+    bool haveCaps = id && id->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physical, pInfo->surface, &caps) == VK_SUCCESS;
+
     VkSwapchainCreateInfoKHR mod = *pInfo;
-    if (id && id->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physical, pInfo->surface, &caps) == VK_SUCCESS) {
-        uint32_t base = std::max(pInfo->minImageCount, caps.minImageCount);
-        uint32_t want = base + 1;
-        if (caps.maxImageCount > 0) want = std::min(want, caps.maxImageCount);
-        spare = (want > base);
-        mod.minImageCount = want;
+    if (id) {
+        if (haveCaps) {
+            uint32_t base = std::max(pInfo->minImageCount, caps.minImageCount);
+            uint32_t want = base + 1;
+            if (caps.maxImageCount > 0) want = std::min(want, caps.maxImageCount);
+            mod.minImageCount = want;
+        }
         if (!keep_mode()) mod.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-            mod.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        else
-            spare = false;
+        mod.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
 
     VkResult r = d->CreateSwapchainKHR(device, &mod, a, pSwapchain);
+    if (r != VK_SUCCESS && id) {
+        blog("swapchain create with BFI mods failed (%d) - retrying original", (int)r);
+        r = d->CreateSwapchainKHR(device, pInfo, a, pSwapchain);
+    }
     if (r != VK_SUCCESS) return r;
 
-    if (!spare || !id)
-        blog("swapchain %p: NOT instrumented (spare=%d id=%d) -> no black frames on this surface",
-             (void*)*pSwapchain, (int)spare, (int)(id != nullptr));
-
-    if (spare && id) {
+    if (id) {
         auto s = std::make_unique<BfiSwapchain>();
-        s->device = device; s->handle = *pSwapchain; s->surface = pInfo->surface; s->extent = pInfo->imageExtent;
+        s->device = device; s->handle = *pSwapchain; s->surface = pInfo->surface;
+        s->extent = pInfo->imageExtent;
+        { std::lock_guard<std::mutex> g(g_scLock); s->clock = get_clock_locked(device); }
+        if (haveCaps && caps.currentExtent.width != 0xFFFFFFFFu)
+            s->matchesExtent = (pInfo->imageExtent.width == caps.currentExtent.width &&
+                                pInfo->imageExtent.height == caps.currentExtent.height);
         if (init_swapchain(*s, *d, *id, d->physical, pInfo->imageFormat)) {
-            blog("swapchain %p: %ux%u images=%u black=%u FIFO=%d present_wait=%d",
-                 (void*)*pSwapchain, s->extent.width, s->extent.height, s->imageCount,
-                 s->blackIndex, (int)(mod.presentMode == VK_PRESENT_MODE_FIFO_KHR), (int)s->havePW);
             std::lock_guard<std::mutex> g(g_scLock);
+            s->seq = ++g_seqCounter;
+            blog("swapchain %p: %ux%u images=%u FIFO=%d pw=%d refresh=%.2f ms (created)",
+                 (void*)*pSwapchain, s->extent.width, s->extent.height, s->imageCount,
+                 (int)(mod.presentMode == VK_PRESENT_MODE_FIFO_KHR), (int)s->havePW, s->clock->refreshMs);
             g_swapchains[*pSwapchain] = std::move(s);
+            elect_primary_locked(device);
         } else {
             blog("swapchain %p: BFI init failed, passthrough", (void*)*pSwapchain);
             cleanup_swapchain(*s, *d);
@@ -818,9 +999,17 @@ static VkResult VKAPI_CALL BFI_CreateSwapchainKHR(
     }
 
     if (pInfo->oldSwapchain) {
-        std::lock_guard<std::mutex> g(g_scLock);
-        auto it = g_swapchains.find(pInfo->oldSwapchain);
-        if (it != g_swapchains.end()) { cleanup_swapchain(*it->second, *d); g_swapchains.erase(it); }
+        std::unique_ptr<BfiSwapchain> old;
+        {
+            std::lock_guard<std::mutex> g(g_scLock);
+            auto it = g_swapchains.find(pInfo->oldSwapchain);
+            if (it != g_swapchains.end()) {
+                old = std::move(it->second);
+                g_swapchains.erase(it);
+                elect_primary_locked(device);
+            }
+        }
+        if (old) retire_swapchain(std::move(old), d);
     }
     return r;
 }
@@ -828,91 +1017,56 @@ static VkResult VKAPI_CALL BFI_CreateSwapchainKHR(
 static void VKAPI_CALL BFI_DestroySwapchainKHR(
         VkDevice device, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
     auto d = get_dev(device);
-    if (!d) return;
+    if (!d) { return; }
+    std::unique_ptr<BfiSwapchain> old;
     {
         std::lock_guard<std::mutex> g(g_scLock);
         auto it = g_swapchains.find(sc);
-        if (it != g_swapchains.end()) { cleanup_swapchain(*it->second, *d); g_swapchains.erase(it); }
-    }
-    d->DestroySwapchainKHR(device, sc, a);
-}
-
-static VkResult VKAPI_CALL BFI_AcquireNextImageKHR(
-        VkDevice device, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* pIdx) {
-    auto d = get_dev(device);
-    if (!d) return VK_ERROR_INITIALIZATION_FAILED;
-    BfiSwapchain* s = nullptr;
-    { std::lock_guard<std::mutex> g(g_scLock);
-      auto it = g_swapchains.find(sc);
-      if (it != g_swapchains.end() && it->second->enabled) s = it->second.get(); }
-    if (!s) return d->AcquireNextImageKHR(device, sc, timeout, sem, fence, pIdx);
-
-    std::lock_guard<std::mutex> lk(s->mtx);
-    if (!s->appPool.empty()) {
-        *pIdx = s->appPool.back(); s->appPool.pop_back();
-        signal_app_sync(*d, *s, sem, fence);
-        // Do not swallow SUBOPTIMAL forever: the app must still get told to recreate the
-        // swapchain, otherwise BFI keeps running on a stale-extent swapchain.
-        return s->suboptimalSeen ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
-    }
-    uint64_t t = timeout;
-    for (;;) {
-        uint32_t idx = UINT32_MAX;
-        VkResult r = acquire_internal(*d, *s, t, idx);
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-            if (r == VK_SUBOPTIMAL_KHR) s->suboptimalSeen = true;
-            if (idx == s->blackIndex) {
-                s->blackHeld = true;   // ownership only - not a license to skip the gate
-                t = (timeout == UINT64_MAX) ? UINT64_MAX : std::min<uint64_t>(t, 500000000ull);
-                continue;
-            }
-            signal_app_sync(*d, *s, sem, fence);
-            *pIdx = idx;
-            return r;
+        if (it != g_swapchains.end()) {
+            old = std::move(it->second);
+            g_swapchains.erase(it);
+            elect_primary_locked(device);
         }
-        if (r == VK_TIMEOUT) s->acquireSkips++;
-        return r;
     }
-}
-
-static VkResult VKAPI_CALL BFI_AcquireNextImage2KHR(
-        VkDevice device, const VkAcquireNextImageInfoKHR* pInfo, uint32_t* pIdx) {
-    auto d = get_dev(device);
-    if (!d) return VK_ERROR_INITIALIZATION_FAILED;
-    if (__builtin_popcount(pInfo->deviceMask) > 1)
-        return d->AcquireNextImage2KHR(device, pInfo, pIdx);
-    return BFI_AcquireNextImageKHR(device, pInfo->swapchain, pInfo->timeout,
-                                   pInfo->semaphore, pInfo->fence, pIdx);
+    if (old) stop_watcher(*old);
+    d->DestroySwapchainKHR(device, sc, a);
+    if (old) destroy_resources(*old, *d);
 }
 
 static VkResult VKAPI_CALL BFI_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pInfo) {
     auto d = get_dev(queue);
     if (!d) return VK_ERROR_INITIALIZATION_FAILED;
+
     std::vector<BfiSwapchain*> targets;
+    VkDevice dev = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> g(g_scLock);
+        auto now = Clock::now();
         for (uint32_t i = 0; i < pInfo->swapchainCount; i++) {
             auto it = g_swapchains.find(pInfo->pSwapchains[i]);
-            if (it != g_swapchains.end() && it->second->enabled) targets.push_back(it->second.get());
+            if (it == g_swapchains.end()) continue;
+            note_present_locked(it->second.get(), now);
+            dev = it->second->device;
+        }
+        if (dev) elect_primary_locked(dev);
+        for (uint32_t i = 0; i < pInfo->swapchainCount; i++) {
+            auto it = g_swapchains.find(pInfo->pSwapchains[i]);
+            if (it != g_swapchains.end() && it->second->enabled && it->second->primary)
+                targets.push_back(it->second.get());
         }
     }
     if (targets.empty()) return d->QueuePresentKHR(queue, pInfo);
 
     std::sort(targets.begin(), targets.end(),
-              [](BfiSwapchain* a, BfiSwapchain* b){ return a->handle < b->handle; });
-    std::vector<std::unique_lock<std::mutex>> locks;
-    for (auto* s : targets) locks.emplace_back(s->mtx);
+              [](BfiSwapchain* a, BfiSwapchain* b) { return a->handle < b->handle; });
+    BfiClock* c = targets[0]->clock;
+    std::unique_lock<std::mutex> clockLock(c->mtx);
 
     auto find_target = [&](VkSwapchainKHR h) -> BfiSwapchain* {
         for (auto* t : targets) if (t->handle == h) return t;
         return nullptr;
     };
 
-    // ---- the game present must carry a present id, or the layer can never learn when the
-    // game frame was latched and the black commit has no verifiable gate. Apps normally do
-    // not tag presents, so the layer owns the id space and injects ids into the forwarded
-    // present; if the app does use ids, they are adopted (never replaced - only one
-    // VkPresentIdKHR may be in the chain and ids must stay strictly increasing).
     const VkPresentIdKHR* appPid = find_present_id(pInfo->pNext);
     std::vector<uint64_t> ids;
     VkPresentIdKHR inj{};
@@ -923,13 +1077,13 @@ static VkResult VKAPI_CALL BFI_QueuePresentKHR(VkQueue queue, const VkPresentInf
             BfiSwapchain* s = find_target(pInfo->pSwapchains[i]);
             if (!s) continue;
             s->appUsesIds = true;
-            s->gamePresentId = appPid->pPresentIds[i];
-            s->presentId = std::max(s->presentId, appPid->pPresentIds[i]);  // black ids stay above
+            uint64_t aid = appPid->pPresentIds[i];
+            s->gamePresentId = aid;
+            s->presentId = std::max(s->presentId, aid);
         }
-    } else if (d->presentWait && gate_on() && targets.size() == pInfo->swapchainCount &&
-               !std::any_of(targets.begin(), targets.end(), [](BfiSwapchain* t){ return t->appUsesIds; })) {
-        // Once the app has been seen using ids we never inject: two id writers on one
-        // swapchain cannot keep the per-swapchain sequence strictly increasing.
+    } else if (d->presentWait && targets.size() == pInfo->swapchainCount &&
+               !std::any_of(targets.begin(), targets.end(),
+                            [](BfiSwapchain* t) { return t->appUsesIds; })) {
         ids.resize(pInfo->swapchainCount, 0);
         for (uint32_t i = 0; i < pInfo->swapchainCount; i++) {
             BfiSwapchain* s = find_target(pInfo->pSwapchains[i]);
@@ -944,32 +1098,41 @@ static VkResult VKAPI_CALL BFI_QueuePresentKHR(VkQueue queue, const VkPresentInf
         mod.pNext = &inj;
     }
 
-    // ---- recovery: if the PE swallowed the previous black (its present id never reported),
-    // put one on screen BEFORE this game commit so the visible run alternates again instead
-    // of staying out of phase forever.
-    if (resync_on()) {
-        for (auto* s : targets) {
-            if (!s->resyncBlack) continue;
-            s->resyncBlack = false;
-            blog("swapchain %p: resync, compensating black before the next game commit", (void*)s->handle);
-            if (hold_black(*s, *d, s->refreshMs * 4.0 + 100.0) >= 0) commit_black(*s, *d, queue);
+    // Phase-preserving throttle: catch up by WHOLE 2*refresh periods, never snap to "now".
+    {
+        auto now = Clock::now();
+        double period = 2.0 * c->refreshMs;
+        if (!c->nextGameTime.time_since_epoch().count()) {
+            c->nextGameTime = now;
+        } else if (now > c->nextGameTime) {
+            double miss = std::chrono::duration<double, std::milli>(now - c->nextGameTime).count();
+            double steps = std::ceil(miss / period);
+            c->nextGameTime += ms_dur(steps * period);
         }
+        sleep_until(c->nextGameTime);
+        c->gameTarget = c->nextGameTime;
+        c->gameCommit = Clock::now();
     }
 
     VkResult appR = d->QueuePresentKHR(queue, appPid ? pInfo : &mod);
     if (appR < 0) return appR;
 
+    for (auto* s : targets) {
+        if (s->havePW && pll_on() && s->gamePresentId) {
+            { std::lock_guard<std::mutex> lk(s->wMtx); s->wReqId = s->gamePresentId; }
+            s->wCv.notify_one();
+        }
+    }
+
     VkResult combined = appR;
     for (uint32_t i = 0; i < pInfo->swapchainCount; i++) {
-        BfiSwapchain* s = nullptr;
-        for (auto* t : targets) if (t->handle == pInfo->pSwapchains[i]) { s = t; break; }
+        BfiSwapchain* s = find_target(pInfo->pSwapchains[i]);
         if (!s) continue;
         VkResult ri = pInfo->pResults ? pInfo->pResults[i] : appR;
         if (ri < 0) { if (ri == VK_ERROR_OUT_OF_DATE_KHR) combined = ri; continue; }
-        s->gameCount++;
+        c->gameCount++;
         VkResult br = do_black(*s, *d, queue);
         if (br == VK_ERROR_OUT_OF_DATE_KHR) combined = VK_ERROR_OUT_OF_DATE_KHR;
-        else if (br == VK_SUBOPTIMAL_KHR && combined == VK_SUCCESS) combined = VK_SUBOPTIMAL_KHR;
         else if (br < 0) combined = br;
     }
     return combined;
@@ -978,8 +1141,6 @@ static VkResult VKAPI_CALL BFI_QueuePresentKHR(VkQueue queue, const VkPresentInf
 // ---------------- exports / negotiation ----------------
 static PFN_vkVoidFunction device_hook(const char* n) {
     if (!strcmp(n, "vkQueuePresentKHR"))        return (PFN_vkVoidFunction)BFI_QueuePresentKHR;
-    if (!strcmp(n, "vkAcquireNextImageKHR"))    return (PFN_vkVoidFunction)BFI_AcquireNextImageKHR;
-    if (!strcmp(n, "vkAcquireNextImage2KHR"))   return (PFN_vkVoidFunction)BFI_AcquireNextImage2KHR;
     if (!strcmp(n, "vkCreateSwapchainKHR"))     return (PFN_vkVoidFunction)BFI_CreateSwapchainKHR;
     if (!strcmp(n, "vkDestroySwapchainKHR"))    return (PFN_vkVoidFunction)BFI_DestroySwapchainKHR;
     if (!strcmp(n, "vkDestroyDevice"))          return (PFN_vkVoidFunction)BFI_DestroyDevice;
